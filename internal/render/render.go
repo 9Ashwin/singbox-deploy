@@ -1,0 +1,503 @@
+package render
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"text/template"
+
+	"github.com/9Ashwin/singbox-deploy/internal/config"
+)
+
+type singBoxConfig struct {
+	Log       singBoxLog        `json:"log"`
+	Inbounds  []any             `json:"inbounds"`
+	Outbounds []singBoxOutbound `json:"outbounds"`
+	Route     singBoxRoute      `json:"route"`
+}
+
+type singBoxLog struct {
+	Level     string `json:"level"`
+	Timestamp bool   `json:"timestamp"`
+}
+
+type hy2Inbound struct {
+	Type       string    `json:"type"`
+	Tag        string    `json:"tag"`
+	Listen     string    `json:"listen"`
+	ListenPort int       `json:"listen_port"`
+	UpMbps     int       `json:"up_mbps,omitzero"`
+	DownMbps   int       `json:"down_mbps,omitzero"`
+	Obfs       *hy2Obfs  `json:"obfs,omitzero"`
+	Users      []hy2User `json:"users"`
+	Masquerade string    `json:"masquerade,omitempty"`
+	TLS        hy2TLS    `json:"tls"`
+}
+
+type hy2Obfs struct {
+	Type     string `json:"type"`
+	Password string `json:"password"`
+}
+
+type hy2User struct {
+	Name     string `json:"name,omitempty"`
+	Password string `json:"password"`
+}
+
+type hy2TLS struct {
+	Enabled         bool     `json:"enabled"`
+	ALPN            []string `json:"alpn,omitempty"`
+	CertificatePath string   `json:"certificate_path"`
+	KeyPath         string   `json:"key_path"`
+}
+
+type vlessInbound struct {
+	Type       string      `json:"type"`
+	Tag        string      `json:"tag"`
+	Listen     string      `json:"listen"`
+	ListenPort int         `json:"listen_port"`
+	Users      []vlessUser `json:"users"`
+	TLS        realityTLS  `json:"tls"`
+}
+
+type vlessUser struct {
+	Name string `json:"name,omitempty"`
+	UUID string `json:"uuid"`
+	Flow string `json:"flow"`
+}
+
+type realityTLS struct {
+	Enabled    bool          `json:"enabled"`
+	ServerName string        `json:"server_name"`
+	Reality    realityConfig `json:"reality"`
+}
+
+type realityConfig struct {
+	Enabled    bool             `json:"enabled"`
+	Handshake  realityHandshake `json:"handshake"`
+	PrivateKey string           `json:"private_key"`
+	ShortID    []string         `json:"short_id"`
+}
+
+type realityHandshake struct {
+	Server     string `json:"server"`
+	ServerPort int    `json:"server_port"`
+}
+
+type singBoxOutbound struct {
+	Type string `json:"type"`
+	Tag  string `json:"tag"`
+}
+
+type singBoxRoute struct {
+	Rules []singBoxRule `json:"rules"`
+	Final string        `json:"final"`
+}
+
+type singBoxRule struct {
+	Action      string `json:"action"`
+	IPIsPrivate bool   `json:"ip_is_private,omitzero"`
+}
+
+// RenderSingBox renders a sing-box 1.14+ JSON configuration containing
+// Hysteria2 (UDP) and VLESS-REALITY-Vision (TCP) inbounds.
+func RenderSingBox(cfg config.Config) ([]byte, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+
+	var obfs *hy2Obfs
+	if cfg.Hy2ObfsPassword != "" {
+		obfs = new(hy2Obfs{
+			Type:     "salamander",
+			Password: cfg.Hy2ObfsPassword,
+		})
+	}
+
+	hy2 := hy2Inbound{
+		Type:       "hysteria2",
+		Tag:        "hy2-in",
+		Listen:     cfg.ListenAddr,
+		ListenPort: cfg.Hy2Port,
+		// Server upload corresponds to client download; server download to client upload.
+		UpMbps:     cfg.Hy2ClientDownMbps,
+		DownMbps:   cfg.Hy2ClientUpMbps,
+		Obfs:       obfs,
+		Users:      []hy2User{{Name: "default", Password: cfg.Hy2Password}},
+		Masquerade: cfg.Hy2Masquerade,
+		TLS: hy2TLS{
+			Enabled:         true,
+			ALPN:            []string{"h3"},
+			CertificatePath: cfg.TLSCertPath,
+			KeyPath:         cfg.TLSKeyPath,
+		},
+	}
+
+	vless := vlessInbound{
+		Type:       "vless",
+		Tag:        "vless-reality-in",
+		Listen:     cfg.ListenAddr,
+		ListenPort: cfg.RealityPort,
+		Users: []vlessUser{
+			{
+				Name: "default",
+				UUID: cfg.RealityUUID,
+				Flow: "xtls-rprx-vision",
+			},
+		},
+		TLS: realityTLS{
+			Enabled:    true,
+			ServerName: cfg.RealityServerName,
+			Reality: realityConfig{
+				Enabled: true,
+				Handshake: realityHandshake{
+					Server:     cfg.RealityHandshakeServer,
+					ServerPort: cfg.RealityHandshakePort,
+				},
+				PrivateKey: cfg.RealityPrivateKey,
+				ShortID:    []string{cfg.RealityShortID},
+			},
+		},
+	}
+
+	doc := singBoxConfig{
+		Log: singBoxLog{
+			Level:     "warn",
+			Timestamp: true,
+		},
+		Inbounds: []any{hy2, vless},
+		Outbounds: []singBoxOutbound{
+			{Type: "direct", Tag: "direct"},
+		},
+		Route: singBoxRoute{
+			Rules: []singBoxRule{
+				{Action: "sniff"},
+				{IPIsPrivate: true, Action: "reject"},
+			},
+			Final: "direct",
+		},
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(doc); err != nil {
+		return nil, fmt.Errorf("encode sing-box config: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+var funcMap = template.FuncMap{
+	"quote": strconv.Quote,
+}
+
+var clashTemplate = template.Must(template.New("clash").Funcs(funcMap).Parse(`# Clash Verge (Mihomo) profile generated by singbox-deploy
+# Primary: Hysteria2 (UDP/QUIC, resists evening packet loss)
+# Fallback: VLESS-REALITY-Vision (TCP, resists UDP QoS throttling)
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - '*.lan'
+    - '*.local'
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  proxy-server-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+    - https://dns.alidns.com/dns-query
+  fallback:
+    - 1.1.1.1
+    - 8.8.8.8
+    - https://dns.cloudflare.com/dns-query
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+  respect-rules: true
+
+proxies:
+  - name: {{.NodePrefix}}-Hy2
+    type: hysteria2
+    server: {{.ServerAddr}}
+    port: {{.Hy2Port}}
+{{- if .HopEnabled}}
+    ports: "{{.Hy2HopStart}}-{{.Hy2HopEnd}}"
+    hop-interval: {{.Hy2HopInterval}}
+{{- end}}
+    password: {{quote .Hy2Password}}
+    up: "{{.Hy2ClientUpMbps}} Mbps"
+    down: "{{.Hy2ClientDownMbps}} Mbps"
+{{- if .Hy2ObfsPassword}}
+    obfs: salamander
+    obfs-password: {{quote .Hy2ObfsPassword}}
+{{- end}}
+    sni: {{.Domain}}
+    alpn:
+      - h3
+    skip-cert-verify: false
+
+  - name: {{.NodePrefix}}-Reality
+    type: vless
+    server: {{.ServerAddr}}
+    port: {{.RealityPort}}
+    uuid: {{.RealityUUID}}
+    network: tcp
+    udp: true
+    tls: true
+    servername: {{.RealityServerName}}
+    flow: xtls-rprx-vision
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: {{.RealityPublicKey}}
+      short-id: {{.RealityShortID}}
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Auto-Fallback
+      - Auto-Fastest
+      - {{.NodePrefix}}-Hy2
+      - {{.NodePrefix}}-Reality
+      - DIRECT
+
+  - name: Auto-Fallback
+    type: fallback
+    url: https://www.gstatic.com/generate_204
+    interval: 120
+    proxies:
+      - {{.NodePrefix}}-Hy2
+      - {{.NodePrefix}}-Reality
+
+  - name: Auto-Fastest
+    type: url-test
+    url: https://www.gstatic.com/generate_204
+    interval: 180
+    tolerance: 40
+    proxies:
+      - {{.NodePrefix}}-Hy2
+      - {{.NodePrefix}}-Reality
+
+rules:
+  - DOMAIN-SUFFIX,github.com,PROXY
+  - DOMAIN-SUFFIX,githubusercontent.com,PROXY
+  - DOMAIN-SUFFIX,google.com,PROXY
+  - DOMAIN-SUFFIX,googleapis.com,PROXY
+  - DOMAIN-SUFFIX,gstatic.com,PROXY
+  - DOMAIN-SUFFIX,stackoverflow.com,PROXY
+  - DOMAIN-SUFFIX,gitlab.com,PROXY
+  - DOMAIN-SUFFIX,docker.com,PROXY
+  - DOMAIN-SUFFIX,docker.io,PROXY
+  - DOMAIN-SUFFIX,openai.com,PROXY
+  - DOMAIN-SUFFIX,anthropic.com,PROXY
+  - DOMAIN-SUFFIX,cloudflare.com,PROXY
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY
+`))
+
+// RenderClashProfile renders a Clash Verge (Mihomo) profile YAML.
+func RenderClashProfile(cfg config.Config) ([]byte, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	var buf bytes.Buffer
+	if err := clashTemplate.Execute(&buf, cfg); err != nil {
+		return nil, fmt.Errorf("render clash profile: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+var composeTemplate = template.Must(template.New("compose").Parse(`name: singbox-deploy
+
+services:
+  sing-box:
+    image: {{.SingBoxImage}}
+    container_name: singbox-deploy
+    restart: unless-stopped
+    network_mode: host
+    command: ["-D", "/var/lib/sing-box", "-c", "/etc/sing-box/config.json", "run"]
+    volumes:
+      - ./sing-box.json:/etc/sing-box/config.json:ro
+      - {{.TLSCertDir}}:{{.TLSCertDir}}:ro
+`))
+
+// RenderDockerCompose renders a host-network Docker Compose file for sing-box.
+func RenderDockerCompose(cfg config.Config) ([]byte, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	var buf bytes.Buffer
+	if err := composeTemplate.Execute(&buf, cfg); err != nil {
+		return nil, fmt.Errorf("render docker-compose: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+const sysctlContent = `# Linux kernel network tuning generated by singbox-deploy
+# Improves QUIC/Hysteria2 throughput and TCP REALITY resilience under packet loss.
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_mtu_probing = 1
+`
+
+// RenderSysctl returns recommended Linux sysctl tuning for QUIC and TCP proxies.
+func RenderSysctl() []byte {
+	return []byte(sysctlContent)
+}
+
+var portHoppingTemplate = template.Must(template.New("porthop").Parse(`#!/usr/bin/env bash
+set -euo pipefail
+
+IFACE="{{.NetInterface}}"
+HY2_PORT="{{.Hy2Port}}"
+HOP_START="{{.Hy2HopStart}}"
+HOP_END="{{.Hy2HopEnd}}"
+NFT_TABLE="singbox_hy2_hop"
+
+usage() {
+  echo "Usage: $0 {apply|clear|status}" >&2
+  exit 1
+}
+
+if [[ "$HOP_START" == "0" || "$HOP_END" == "0" ]]; then
+  echo "Port hopping is disabled (HY2_HOP_START=0)."
+  exit 0
+fi
+
+cmd="${1:-}"
+[[ -n "$cmd" ]] || usage
+
+if command -v nft >/dev/null 2>&1; then
+  case "$cmd" in
+    apply)
+      nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+      nft -f - <<EOF
+table inet ${NFT_TABLE} {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname "${IFACE}" udp dport ${HOP_START}-${HOP_END} redirect to :${HY2_PORT}
+  }
+}
+EOF
+      echo "Applied nftables UDP port hopping on ${IFACE}: ${HOP_START}-${HOP_END} -> ${HY2_PORT}"
+      ;;
+    clear)
+      nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+      echo "Cleared nftables table inet ${NFT_TABLE}"
+      ;;
+    status)
+      nft list table inet "$NFT_TABLE" 2>/dev/null || echo "Table inet ${NFT_TABLE} is not active"
+      ;;
+    *)
+      usage
+      ;;
+  esac
+elif command -v iptables >/dev/null 2>&1; then
+  case "$cmd" in
+    apply)
+      iptables -t nat -C PREROUTING -i "$IFACE" -p udp --dport "${HOP_START}:${HOP_END}" -j REDIRECT --to-ports "$HY2_PORT" 2>/dev/null || \
+        iptables -t nat -A PREROUTING -i "$IFACE" -p udp --dport "${HOP_START}:${HOP_END}" -j REDIRECT --to-ports "$HY2_PORT"
+      echo "Applied iptables UDP port hopping on ${IFACE}: ${HOP_START}:${HOP_END} -> ${HY2_PORT}"
+      ;;
+    clear)
+      iptables -t nat -D PREROUTING -i "$IFACE" -p udp --dport "${HOP_START}:${HOP_END}" -j REDIRECT --to-ports "$HY2_PORT" 2>/dev/null || true
+      echo "Cleared iptables UDP port hopping rule"
+      ;;
+    status)
+      iptables -t nat -S PREROUTING | grep -F "REDIRECT --to-ports ${HY2_PORT}" || echo "No matching iptables rule"
+      ;;
+    *)
+      usage
+      ;;
+  esac
+else
+  echo "error: neither nft nor iptables found" >&2
+  exit 1
+fi
+`))
+
+// RenderPortHopping renders an idempotent Linux UDP port-hopping script.
+func RenderPortHopping(cfg config.Config) ([]byte, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	var buf bytes.Buffer
+	if err := portHoppingTemplate.Execute(&buf, cfg); err != nil {
+		return nil, fmt.Errorf("render port-hopping script: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// WriteAll renders all deployment and client files into outDir.
+func WriteAll(cfg config.Config, outDir string) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return fmt.Errorf("create output directory %s: %w", outDir, err)
+	}
+
+	sb, err := RenderSingBox(cfg)
+	if err != nil {
+		return err
+	}
+	clash, err := RenderClashProfile(cfg)
+	if err != nil {
+		return err
+	}
+	compose, err := RenderDockerCompose(cfg)
+	if err != nil {
+		return err
+	}
+	hop, err := RenderPortHopping(cfg)
+	if err != nil {
+		return err
+	}
+
+	files := []struct {
+		name string
+		data []byte
+		mode os.FileMode
+	}{
+		{"sing-box.json", sb, 0o600},
+		{"clash-profile.yaml", clash, 0o600},
+		{"docker-compose.yml", compose, 0o644},
+		{"sysctl-tuning.conf", RenderSysctl(), 0o644},
+		{"port-hopping.sh", hop, 0o755},
+	}
+
+	for _, f := range files {
+		p := filepath.Join(outDir, f.name)
+		if err := os.WriteFile(p, f.data, f.mode); err != nil {
+			return fmt.Errorf("write %s: %w", p, err)
+		}
+		if err := os.Chmod(p, f.mode); err != nil {
+			return fmt.Errorf("chmod %s: %w", p, err)
+		}
+	}
+	return nil
+}

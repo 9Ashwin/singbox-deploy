@@ -1,0 +1,7 @@
+.env
+generated/
+bin/
+dist/
+.DS_Store
+.idea/
+*.out
