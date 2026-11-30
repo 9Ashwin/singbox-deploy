@@ -225,11 +225,8 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 			}
 			fmt.Fprintln(stdout, "sing-box check (native): OK")
 		} else if _, err := exec.LookPath("docker"); err == nil {
-			cmd := exec.Command("docker", "run", "--rm",
-				"-v", absSB+":/etc/sing-box/config.json:ro",
-				cfg.SingBoxImage,
-				"check", "-c", "/etc/sing-box/config.json",
-			)
+			dockerArgs := buildDockerVerifyArgs(absSB, cfg.TLSCertDir, cfg.SingBoxImage)
+			cmd := exec.Command("docker", dockerArgs...)
 			cmd.Stdout = stdout
 			cmd.Stderr = stderr
 			if err := cmd.Run(); err != nil {
@@ -244,6 +241,20 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 
 	fmt.Fprintln(stdout, "Verification passed.")
 	return 0
+}
+
+func buildDockerVerifyArgs(absSingBoxPath, certDir, image string) []string {
+	args := []string{
+		"run", "--rm",
+		"-v", absSingBoxPath + ":/etc/sing-box/config.json:ro",
+	}
+	if certDir != "" {
+		if info, err := os.Stat(certDir); err == nil && info.IsDir() {
+			args = append(args, "-v", certDir+":"+certDir+":ro")
+		}
+	}
+	args = append(args, image, "check", "-c", "/etc/sing-box/config.json")
+	return args
 }
 
 func loadAndValidateEnv(path string) (config.Config, error) {

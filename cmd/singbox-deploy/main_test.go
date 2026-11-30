@@ -63,3 +63,18 @@ func TestCLIRejectsMissingDomainOnInit(t *testing.T) {
 		t.Fatalf("expected non-zero exit when --domain is omitted")
 	}
 }
+
+func TestBuildDockerVerifyArgsMountsExistingCertDir(t *testing.T) {
+	certDir := t.TempDir()
+	args := buildDockerVerifyArgs("/tmp/sing-box.json", certDir, "ghcr.io/sagernet/sing-box:v1.14.6")
+	joined := strings.Join(args, " ")
+	wantMount := "-v " + certDir + ":" + certDir + ":ro"
+	if !strings.Contains(joined, wantMount) {
+		t.Fatalf("expected certDir mount %q in %q", wantMount, joined)
+	}
+
+	missingArgs := buildDockerVerifyArgs("/tmp/sing-box.json", filepath.Join(certDir, "does-not-exist"), "ghcr.io/sagernet/sing-box:v1.14.6")
+	if strings.Contains(strings.Join(missingArgs, " "), "does-not-exist") {
+		t.Fatalf("expected missing certDir to be omitted, got %v", missingArgs)
+	}
+}
